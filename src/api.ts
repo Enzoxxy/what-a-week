@@ -1,4 +1,4 @@
-import type { Task, TaskStatus, Week, WeekDetail } from "./types";
+import type { Task, TaskMoveInput, TaskStatus, Week, WeekDetail } from "./types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
@@ -68,6 +68,11 @@ export const api = {
     request<Task>(`/api/tasks/${id}/status`, {
       method: "PATCH",
       body: JSON.stringify({ status })
+    }),
+  moveTask: (id: number, input: TaskMoveInput) =>
+    request<Task>(`/api/tasks/${id}/move`, {
+      method: "PATCH",
+      body: JSON.stringify(input)
     }),
   deleteTask: (id: number) =>
     request<void>(`/api/tasks/${id}`, {

@@ -1,7 +1,29 @@
-import { Check, ChevronRight, Clock3, Link2, Plus, RefreshCcw, RotateCcw, Trash2, X } from "lucide-react";
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import {
+  DndContext,
+  DragEndEvent,
+  DragOverlay,
+  DragOverEvent,
+  DragStartEvent,
+  PointerSensor,
+  useDraggable,
+  useDroppable,
+  useSensor,
+  useSensors
+} from "@dnd-kit/core";
+import { CSS } from "@dnd-kit/utilities";
+import { Check, ChevronRight, Clock3, GripVertical, Link2, Plus, RefreshCcw, RotateCcw, Trash2, X } from "lucide-react";
+import { CSSProperties, FormEvent, useEffect, useMemo, useState } from "react";
 import { api } from "./api";
-import type { ScheduleTime, Task, TaskGroup, TaskStatus, Week, WeekDetail } from "./types";
+import type { ScheduleTime, Task, TaskGroup, TaskMoveInput, TaskStatus, Week, WeekDetail } from "./types";
+
+type DropKind = "root" | "before" | "inside" | "after";
+
+interface DropTarget {
+  kind: DropKind;
+  groupId: number;
+  taskId: number | null;
+  parentId: number | null;
+}
 
 export function App() {
   const [weeks, setWeeks] = useState<Week[]>([]);
@@ -9,6 +31,9 @@ export function App() {
   const [detail, setDetail] = useState<WeekDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
+  const [activeTask, setActiveTask] = useState<Task | null>(null);
+  const [activeDropId, setActiveDropId] = useState<string | null>(null);
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
 
   const scheduleTasks = useMemo(() => {
     if (!detail) return [];
@@ -128,6 +153,36 @@ export function App() {
     await refreshWeek();
   }
 
+  function handleDragStart(event: DragStartEvent) {
+    if (!detail) return;
+    const taskId = Number(event.active.id);
+    setActiveTask(findTaskById(detail.groups, taskId));
+  }
+
+  function handleDragOver(event: DragOverEvent) {
+    setActiveDropId((event.over?.id as string | undefined) ?? null);
+  }
+
+  async function handleDragEnd(event: DragEndEvent) {
+    const movedTask = activeTask;
+    setActiveTask(null);
+    setActiveDropId(null);
+    if (!detail || !movedTask || !event.over) return;
+
+    const target = event.over.data.current as DropTarget | undefined;
+    if (!target || target.taskId === movedTask.id) return;
+
+    const input = buildMoveInput(detail, movedTask, target);
+    if (!input || isSameTaskPosition(movedTask, input)) return;
+
+    try {
+      await api.moveTask(movedTask.id, input);
+      await refreshWeek(detail.id);
+    } catch (error) {
+      setMessage((error as Error).message);
+    }
+  }
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -181,18 +236,39 @@ export function App() {
                 <WeekEditor week={detail} onSave={updateWeek} onDelete={deleteWeek} />
                 <Progress groups={detail.groups} />
               </div>
-              <div className="group-stack">
-                {detail.groups.map((group) => (
-                  <TaskGroupView
-                    key={group.id}
-                    group={group}
-                    onCreateTask={(title, note, parentId) => createTask(group, title, note, parentId)}
-                    onToggle={toggleTask}
-                    onUpdate={updateTask}
-                    onDelete={removeTask}
-                  />
-                ))}
-              </div>
+              <DndContext
+                sensors={sensors}
+                onDragStart={handleDragStart}
+                onDragOver={handleDragOver}
+                onDragCancel={() => {
+                  setActiveTask(null);
+                  setActiveDropId(null);
+                }}
+                onDragEnd={handleDragEnd}
+              >
+                <div className="group-stack">
+                  {detail.groups.map((group) => (
+                    <TaskGroupView
+                      key={group.id}
+                      group={group}
+                      activeDropId={activeDropId}
+                      dragging={Boolean(activeTask)}
+                      onCreateTask={(title, note, parentId) => createTask(group, title, note, parentId)}
+                      onToggle={toggleTask}
+                      onUpdate={updateTask}
+                      onDelete={removeTask}
+                    />
+                  ))}
+                </div>
+                <DragOverlay>
+                  {activeTask && (
+                    <div className="drag-overlay">
+                      <strong>{activeTask.title}</strong>
+                      {activeTask.children.length > 0 && <span>{flattenTasks(activeTask.children).length} 个子任务</span>}
+                    </div>
+                  )}
+                </DragOverlay>
+              </DndContext>
             </>
           )}
           {!loading && !detail && <div className="empty-state">暂无周计划</div>}
@@ -308,12 +384,16 @@ function WeekEditor({
 
 function TaskGroupView({
   group,
+  activeDropId,
+  dragging,
   onCreateTask,
   onToggle,
   onUpdate,
   onDelete
 }: {
   group: TaskGroup;
+  activeDropId: string | null;
+  dragging: boolean;
   onCreateTask: (title: string, note?: string, parentId?: number | null) => Promise<void>;
   onToggle: (task: Task) => Promise<void>;
   onUpdate: (task: Task, input: Partial<{ title: string; note: string }>) => Promise<void>;
@@ -341,6 +421,7 @@ function TaskGroupView({
         </button>
       </form>
       <div className="task-list">
+        <RootDropZone group={group} activeDropId={activeDropId} dragging={dragging} />
         {group.tasks.length === 0 && <div className="empty-state compact">暂无任务</div>}
         {group.tasks.map((task) => (
           <TaskItem
@@ -348,6 +429,7 @@ function TaskGroupView({
             task={task}
             group={group}
             level={0}
+            activeDropId={activeDropId}
             onCreateTask={onCreateTask}
             onToggle={onToggle}
             onUpdate={onUpdate}
@@ -363,6 +445,7 @@ function TaskItem({
   task,
   group,
   level,
+  activeDropId,
   onCreateTask,
   onToggle,
   onUpdate,
@@ -371,6 +454,7 @@ function TaskItem({
   task: Task;
   group: TaskGroup;
   level: number;
+  activeDropId: string | null;
   onCreateTask: (title: string, note?: string, parentId?: number | null) => Promise<void>;
   onToggle: (task: Task) => Promise<void>;
   onUpdate: (task: Task, input: Partial<{ title: string; note: string }>) => Promise<void>;
@@ -383,6 +467,15 @@ function TaskItem({
   const [note, setNote] = useState(task.note);
   const [childTitle, setChildTitle] = useState("");
   const hasChildren = task.children.length > 0;
+  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
+    id: task.id,
+    data: { taskId: task.id }
+  });
+  const dragStyle = transform
+    ? ({
+        transform: CSS.Translate.toString(transform)
+      } as CSSProperties)
+    : undefined;
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -400,8 +493,21 @@ function TaskItem({
   }
 
   return (
-    <div className="task-node" style={{ "--level": level } as React.CSSProperties}>
+    <div
+      ref={setNodeRef}
+      className={`task-node ${isDragging ? "dragging" : ""}`}
+      style={{ "--level": level, ...dragStyle } as CSSProperties}
+    >
+      <TaskDropZone
+        id={`task:${task.id}:before`}
+        className="drop-line"
+        target={{ kind: "before", groupId: group.id, taskId: task.id, parentId: task.parentId }}
+        activeDropId={activeDropId}
+      />
       <div className={`task-row ${task.status === "completed" ? "done" : ""} ${task.status === "abandoned" ? "abandoned" : ""}`}>
+        <button className="drag-handle" type="button" title="拖拽移动" {...attributes} {...listeners}>
+          <GripVertical size={16} />
+        </button>
         <button className="disclosure" onClick={() => setExpanded((value) => !value)} disabled={!hasChildren} title="展开">
           <ChevronRight size={16} className={expanded ? "open" : ""} />
         </button>
@@ -437,7 +543,19 @@ function TaskItem({
         <button className="icon-button danger" onClick={() => onDelete(task)} title="删除">
           <Trash2 size={16} />
         </button>
+        <TaskDropZone
+          id={`task:${task.id}:inside`}
+          className="inside-drop"
+          target={{ kind: "inside", groupId: group.id, taskId: task.id, parentId: task.id }}
+          activeDropId={activeDropId}
+        />
       </div>
+      <TaskDropZone
+        id={`task:${task.id}:after`}
+        className="drop-line"
+        target={{ kind: "after", groupId: group.id, taskId: task.id, parentId: task.parentId }}
+        activeDropId={activeDropId}
+      />
       {addingChild && (
         <form className="child-row" onSubmit={addChild}>
           <input value={childTitle} onChange={(event) => setChildTitle(event.target.value)} placeholder="新增子任务" />
@@ -451,6 +569,7 @@ function TaskItem({
             task={child}
             group={group}
             level={level + 1}
+            activeDropId={activeDropId}
             onCreateTask={onCreateTask}
             onToggle={onToggle}
             onUpdate={onUpdate}
@@ -459,6 +578,46 @@ function TaskItem({
         ))}
     </div>
   );
+}
+
+function RootDropZone({
+  group,
+  activeDropId,
+  dragging
+}: {
+  group: TaskGroup;
+  activeDropId: string | null;
+  dragging: boolean;
+}) {
+  const id = `group:${group.id}:root`;
+  const { setNodeRef, isOver } = useDroppable({
+    id,
+    data: { kind: "root", groupId: group.id, taskId: null, parentId: null } satisfies DropTarget
+  });
+
+  return (
+    <div
+      ref={setNodeRef}
+      className={`root-drop-zone ${dragging ? "visible" : ""} ${isOver || activeDropId === id ? "active" : ""}`}
+    >
+      移为一级任务
+    </div>
+  );
+}
+
+function TaskDropZone({
+  id,
+  className,
+  target,
+  activeDropId
+}: {
+  id: string;
+  className: string;
+  target: DropTarget;
+  activeDropId: string | null;
+}) {
+  const { setNodeRef, isOver } = useDroppable({ id, data: target });
+  return <div ref={setNodeRef} className={`${className} ${isOver || activeDropId === id ? "active" : ""}`} />;
 }
 
 function Progress({ groups }: { groups: TaskGroup[] }) {
@@ -477,6 +636,85 @@ function Progress({ groups }: { groups: TaskGroup[] }) {
 
 function flattenTasks(tasks: Task[]): Task[] {
   return tasks.flatMap((task) => [task, ...flattenTasks(task.children)]);
+}
+
+function findTaskById(groups: TaskGroup[], taskId: number) {
+  for (const group of groups) {
+    const task = findTaskInList(group.tasks, taskId);
+    if (task) return task;
+  }
+  return null;
+}
+
+function findTaskInList(tasks: Task[], taskId: number): Task | null {
+  for (const task of tasks) {
+    if (task.id === taskId) return task;
+    const child = findTaskInList(task.children, taskId);
+    if (child) return child;
+  }
+  return null;
+}
+
+function buildMoveInput(detail: WeekDetail, movedTask: Task, target: DropTarget): TaskMoveInput | null {
+  if (target.kind === "inside") {
+    if (!target.taskId || target.taskId === movedTask.id || isDescendant(movedTask, target.taskId)) {
+      return null;
+    }
+    return {
+      weekId: detail.id,
+      groupId: target.groupId,
+      parentId: target.taskId,
+      insertBeforeTaskId: null
+    };
+  }
+
+  if (target.kind === "root") {
+    return {
+      weekId: detail.id,
+      groupId: target.groupId,
+      parentId: null,
+      insertBeforeTaskId: null
+    };
+  }
+
+  if (!target.taskId || target.taskId === movedTask.id) {
+    return null;
+  }
+
+  return {
+    weekId: detail.id,
+    groupId: target.groupId,
+    parentId: target.parentId,
+    insertBeforeTaskId:
+      target.kind === "before" ? target.taskId : getNextSiblingId(detail.groups, target.groupId, target.parentId, target.taskId, movedTask.id)
+  };
+}
+
+function isSameTaskPosition(task: Task, input: TaskMoveInput) {
+  return task.groupId === input.groupId && task.parentId === input.parentId && input.insertBeforeTaskId === task.id;
+}
+
+function isDescendant(task: Task, candidateId: number): boolean {
+  return task.children.some((child) => child.id === candidateId || isDescendant(child, candidateId));
+}
+
+function getNextSiblingId(
+  groups: TaskGroup[],
+  groupId: number,
+  parentId: number | null,
+  afterTaskId: number,
+  excludeTaskId: number
+) {
+  const siblings = getSiblingTasks(groups, groupId, parentId).filter((task) => task.id !== excludeTaskId);
+  const index = siblings.findIndex((task) => task.id === afterTaskId);
+  return index >= 0 ? siblings[index + 1]?.id ?? null : null;
+}
+
+function getSiblingTasks(groups: TaskGroup[], groupId: number, parentId: number | null) {
+  if (parentId === null) {
+    return groups.find((group) => group.id === groupId)?.tasks ?? [];
+  }
+  return findTaskById(groups, parentId)?.children ?? [];
 }
 
 function nextTaskStatus(status: TaskStatus): TaskStatus {

@@ -10,6 +10,7 @@ import type {
   Task,
   TaskGroup,
   TaskLink,
+  TaskMoveInput,
   TaskOrigin,
   TaskStatus,
   Week,
@@ -25,7 +26,17 @@ const BASE_GROUPS = [
 
 type Row = Record<string, unknown>;
 type TaskRow = Omit<Task, "links" | "scheduleTimes" | "children" | "isSchedule"> & { isSchedule: 0 | 1 };
+type TaskPositionRow = Pick<Task, "id" | "weekId" | "groupId" | "parentId" | "sortOrder">;
 const TASK_STATUSES: TaskStatus[] = ["open", "completed", "abandoned"];
+
+export class TaskMoveError extends Error {
+  constructor(
+    message: string,
+    public readonly statusCode: 400 | 404 = 400
+  ) {
+    super(message);
+  }
+}
 
 export function listWeeks(): Week[] {
   const db = getDb();
@@ -202,6 +213,87 @@ export function updateTask(
        WHERE id = ?`
     )
     .run(next.title, next.note, next.status, next.groupId, next.parentId, id);
+  return getTask(id);
+}
+
+export function moveTaskTree(id: number, input: TaskMoveInput) {
+  const db = getDb();
+  const task = getTaskPosition(db, id);
+  if (!task) {
+    throw new TaskMoveError("Task not found", 404);
+  }
+
+  if (!Number.isFinite(input.weekId) || !Number.isFinite(input.groupId)) {
+    throw new TaskMoveError("weekId and groupId are required");
+  }
+
+  if (task.weekId !== input.weekId) {
+    throw new TaskMoveError("Task does not belong to the target week");
+  }
+
+  const targetGroup = db
+    .prepare("SELECT id, week_id AS weekId FROM task_groups WHERE id = ?")
+    .get(input.groupId) as { id: number; weekId: number } | undefined;
+  if (!targetGroup || targetGroup.weekId !== input.weekId) {
+    throw new TaskMoveError("Target group not found", 404);
+  }
+
+  const parentId = input.parentId ?? null;
+  if (parentId === id) {
+    throw new TaskMoveError("Cannot move a task under itself");
+  }
+
+  if (parentId !== null) {
+    const parent = getTaskPosition(db, parentId);
+    if (!parent || parent.weekId !== input.weekId) {
+      throw new TaskMoveError("Target parent not found", 404);
+    }
+    if (isTaskDescendant(db, id, parentId)) {
+      throw new TaskMoveError("Cannot move a task under its descendant");
+    }
+  }
+
+  const insertBeforeTaskId = input.insertBeforeTaskId ?? null;
+  if (insertBeforeTaskId === id) {
+    return getTask(id);
+  }
+  if (insertBeforeTaskId !== null) {
+    const insertBefore = getTaskPosition(db, insertBeforeTaskId);
+    if (
+      !insertBefore ||
+      insertBefore.weekId !== input.weekId ||
+      insertBefore.groupId !== input.groupId ||
+      insertBefore.parentId !== parentId
+    ) {
+      throw new TaskMoveError("Insert position is not in the target list", 400);
+    }
+  }
+
+  const tx = db.transaction(() => {
+    const sourceSiblingIds = getSiblingIds(db, task.weekId, task.groupId, task.parentId, id);
+    const targetSiblingIds = getSiblingIds(db, input.weekId, input.groupId, parentId, id);
+    const insertIndex =
+      insertBeforeTaskId === null ? targetSiblingIds.length : targetSiblingIds.indexOf(insertBeforeTaskId);
+    if (insertIndex < 0) {
+      throw new TaskMoveError("Insert position is not in the target list", 400);
+    }
+
+    targetSiblingIds.splice(insertIndex, 0, id);
+    db.prepare(
+      `UPDATE tasks
+       SET group_id = ?, parent_id = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
+    ).run(input.groupId, parentId, id);
+    updateDescendantGroups(db, id, input.groupId);
+
+    const sameSiblingList = task.groupId === input.groupId && task.parentId === parentId;
+    if (!sameSiblingList) {
+      rewriteSortOrders(db, sourceSiblingIds);
+    }
+    rewriteSortOrders(db, targetSiblingIds);
+  });
+
+  tx();
   return getTask(id);
 }
 
@@ -438,6 +530,15 @@ function getTask(id: number): Task | null {
   };
 }
 
+function getTaskPosition(db: Database.Database, id: number) {
+  return db
+    .prepare(
+      `SELECT id, week_id AS weekId, group_id AS groupId, parent_id AS parentId, sort_order AS sortOrder
+       FROM tasks WHERE id = ?`
+    )
+    .get(id) as TaskPositionRow | undefined;
+}
+
 function nextTaskSortOrder(db: Database.Database, weekId: number, groupId: number, parentId: number | null) {
   const row = db
     .prepare(
@@ -447,6 +548,57 @@ function nextTaskSortOrder(db: Database.Database, weekId: number, groupId: numbe
     )
     .get(weekId, groupId, parentId) as { next: number };
   return row.next;
+}
+
+function getSiblingIds(
+  db: Database.Database,
+  weekId: number,
+  groupId: number,
+  parentId: number | null,
+  excludeTaskId: number
+) {
+  return (
+    db
+      .prepare(
+        `SELECT id
+         FROM tasks
+         WHERE week_id = ? AND group_id = ? AND parent_id IS ? AND id != ?
+         ORDER BY sort_order, id`
+      )
+      .all(weekId, groupId, parentId, excludeTaskId) as Array<{ id: number }>
+  ).map((row) => row.id);
+}
+
+function rewriteSortOrders(db: Database.Database, taskIds: number[]) {
+  const statement = db.prepare("UPDATE tasks SET sort_order = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?");
+  taskIds.forEach((taskId, index) => statement.run(index + 1, taskId));
+}
+
+function isTaskDescendant(db: Database.Database, ancestorId: number, taskId: number) {
+  const row = db
+    .prepare(
+      `WITH RECURSIVE descendants(id) AS (
+        SELECT id FROM tasks WHERE parent_id = ?
+        UNION ALL
+        SELECT tasks.id FROM tasks JOIN descendants ON tasks.parent_id = descendants.id
+      )
+      SELECT id FROM descendants WHERE id = ? LIMIT 1`
+    )
+    .get(ancestorId, taskId) as { id: number } | undefined;
+  return Boolean(row);
+}
+
+function updateDescendantGroups(db: Database.Database, taskId: number, groupId: number) {
+  db.prepare(
+    `WITH RECURSIVE descendants(id) AS (
+      SELECT id FROM tasks WHERE parent_id = ?
+      UNION ALL
+      SELECT tasks.id FROM tasks JOIN descendants ON tasks.parent_id = descendants.id
+    )
+    UPDATE tasks
+    SET group_id = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id IN (SELECT id FROM descendants)`
+  ).run(taskId, groupId);
 }
 
 function flattenOpenForRollover(tasks: Task[]): Task[] {

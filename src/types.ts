@@ -42,6 +42,13 @@ export interface Task {
   children: Task[];
 }
 
+export interface TaskMoveInput {
+  weekId: number;
+  groupId: number;
+  parentId: number | null;
+  insertBeforeTaskId: number | null;
+}
+
 export interface TaskGroup {
   id: number;
   weekId: number;

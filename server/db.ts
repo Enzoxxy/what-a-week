@@ -3,8 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const projectRoot = path.resolve(new URL("..", import.meta.url).pathname);
-export const dataDir = path.join(projectRoot, "data");
-export const dbPath = path.join(dataDir, "recorder.sqlite");
+const defaultDbPath = path.join(projectRoot, "data", "recorder.sqlite");
+export const dbPath = process.env.RECORDER_DB_PATH || defaultDbPath;
+export const dataDir = path.dirname(dbPath);
 export const historyPlanPath = path.join(projectRoot, "hisrotry_plan.md");
 
 let db: Database.Database | null = null;

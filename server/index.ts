@@ -12,7 +12,9 @@ import {
   importHistoryPlanIfEmpty,
   isTaskStatus,
   listWeeks,
+  moveTaskTree,
   rolloverWeek,
+  TaskMoveError,
   updateTask,
   updateWeek
 } from "./repository";
@@ -120,6 +122,19 @@ app.patch("/api/tasks/:id/status", (req, res) => {
     return;
   }
   res.json(task);
+});
+
+app.patch("/api/tasks/:id/move", (req, res) => {
+  try {
+    const task = moveTaskTree(Number(req.params.id), req.body ?? {});
+    res.json(task);
+  } catch (error) {
+    if (error instanceof TaskMoveError) {
+      res.status(error.statusCode).json({ error: error.message });
+      return;
+    }
+    res.status(500).json({ error: getErrorMessage(error) });
+  }
 });
 
 app.delete("/api/tasks/:id", (req, res) => {
